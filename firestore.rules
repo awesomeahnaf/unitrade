@@ -1,0 +1,49 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.auth.uid == uid;
+      allow delete: if false;
+    }
+
+    match /products/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.sellerId == request.auth.uid
+        && request.resource.data.title is string && request.resource.data.title.size() > 0
+        && request.resource.data.price is int && request.resource.data.price > 0;
+      allow update: if signedIn() && (
+        // seller edits own listing
+        (resource.data.sellerId == request.auth.uid
+          && request.resource.data.sellerId == resource.data.sellerId)
+        // buyer reserves an unsold item
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sold', 'buyerId'])
+          && resource.data.sold == false
+          && request.resource.data.sold == true
+          && request.resource.data.buyerId == request.auth.uid)
+        // buyer rolls back a failed payment
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sold', 'buyerId'])
+          && resource.data.get('buyerId', null) == request.auth.uid
+          && request.resource.data.sold == false));
+      allow delete: if signedIn() && resource.data.sellerId == request.auth.uid;
+    }
+
+    match /wishlists/{uid}/{document=**} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+    }
+
+    match /orders/{id} {
+      allow read: if signedIn() && (resource.data.buyerId == request.auth.uid
+                                    || resource.data.sellerId == request.auth.uid);
+      allow create: if signedIn() && request.resource.data.buyerId == request.auth.uid
+                       && request.resource.data.status == 'pending';
+      allow update: if signedIn() && resource.data.buyerId == request.auth.uid
+                       && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'reference']);
+      allow delete: if signedIn() && resource.data.buyerId == request.auth.uid
+                       && resource.data.status == 'pending';
+    }
+  }
+}
