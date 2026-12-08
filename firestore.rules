@@ -1,0 +1,161 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+
+    // The fixed admin is the account registered with this email (keep in sync with
+    // kAdminEmail in lib/models.dart). Firebase allows an email only once, so after
+    // you register it, nobody else can use it. No extra database setup needed.
+    function isAdmin() {
+      return signedIn() && request.auth.token.get('email', '').lower() == 'admin@unitrade.app';
+    }
+
+    // Accounts removed by an admin ("banned") can read but not post, chat or order.
+    function userPath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function active() {
+      return signedIn() && (!exists(userPath()) || get(userPath()).data.get('banned', false) != true);
+    }
+
+    // Demo seed data (first launch). Remove these clauses before a real launch if
+    // you don't want the demo to be creatable.
+    function demoDoc() { return request.resource.data.get('isDemo', false) == true; }
+    function demoId(id) { return id.matches('demo_.*'); }
+
+    // "Remove sold products": per-user list of sold items hidden from that user's dashboard.
+    match /hidden/{uid}/{document=**} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+    }
+
+    match /meta/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn() && id == 'seed';
+      allow update, delete: if isAdmin();
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create: if signedIn() && (
+        (request.auth.uid == uid && !request.resource.data.keys().hasAny(['banned', 'isDemo']))
+        || (demoDoc() && demoId(uid)));
+      allow update: if isAdmin() || (signedIn() && request.auth.uid == uid
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['banned', 'isDemo']));
+      allow delete: if isAdmin();
+    }
+
+    match /products/{id} {
+      allow read: if signedIn();
+      allow create: if active()
+        && request.resource.data.title is string && request.resource.data.title.size() > 0
+        && request.resource.data.price is int && request.resource.data.price > 0
+        && (request.resource.data.sellerId == request.auth.uid
+            || (demoDoc() && demoId(request.resource.data.sellerId)));
+      allow update: if isAdmin() || (active() && (
+        // seller edits own listing
+        (resource.data.sellerId == request.auth.uid
+          && request.resource.data.sellerId == resource.data.sellerId)
+        // buyer reserves an unsold item
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sold', 'buyerId'])
+          && resource.data.sold == false
+          && request.resource.data.sold == true
+          && request.resource.data.buyerId == request.auth.uid)
+        // buyer rolls back a failed payment
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sold', 'buyerId'])
+          && resource.data.get('buyerId', null) == request.auth.uid
+          && request.resource.data.sold == false)));
+      allow delete: if signedIn() && (resource.data.sellerId == request.auth.uid || isAdmin());
+    }
+
+    match /wishlists/{uid}/{document=**} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+    }
+
+    // A deal is complete only when buyerReceived AND sellerPaid are both true.
+    function dealStatusOk() {
+      return request.resource.data.status == resource.data.status
+        || (request.resource.data.status == 'completed'
+            && request.resource.data.buyerReceived == true
+            && request.resource.data.sellerPaid == true);
+    }
+
+    match /orders/{id} {
+      allow read: if signedIn() && (resource.data.buyerId == request.auth.uid
+                                    || resource.data.sellerId == request.auth.uid
+                                    || isAdmin());
+      allow create: if active() && (
+        (request.resource.data.buyerId == request.auth.uid
+          && request.resource.data.status == 'pending'
+          && request.resource.data.price is int && request.resource.data.price > 0)
+        || (demoDoc() && demoId(request.resource.data.buyerId)));
+      allow update: if signedIn() && (
+        isAdmin()
+        // buyer: payment status steps
+        || (resource.data.buyerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'reference'])
+            && request.resource.data.status in ['pending', 'paid', 'pay_at_pickup'])
+        // buyer: "I received the item"
+        || (resource.data.buyerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['buyerReceived', 'status', 'completedAt'])
+            && request.resource.data.buyerReceived == true && dealStatusOk())
+        // buyer or seller: pickup spot is negotiable until the deal is complete
+        || ((resource.data.buyerId == request.auth.uid || resource.data.sellerId == request.auth.uid)
+            && resource.data.status != 'completed'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pickup', 'pickupLat', 'pickupLng']))
+        // seller: "I received the payment"
+        || (resource.data.sellerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sellerPaid', 'status', 'completedAt'])
+            && request.resource.data.sellerPaid == true && dealStatusOk()));
+      allow delete: if signedIn() && ((resource.data.buyerId == request.auth.uid
+                                       && resource.data.status == 'pending') || isAdmin());
+    }
+
+    // Chat: chats/{productId}_{buyerId}, with a messages subcollection.
+    // Closing a chat is only allowed once the linked order is completed.
+    function closeOk() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['closed'])
+        || (request.resource.data.closed == true
+            && getAfter(/databases/$(database)/documents/orders/$(resource.data.orderId)).data.status == 'completed');
+    }
+
+    match /chats/{chatId} {
+      // `resource == null` lets the app check whether a thread exists yet.
+      allow get: if isAdmin() || (signedIn() && (resource == null || request.auth.uid in resource.data.participants));
+      allow list: if isAdmin() || (signedIn() && request.auth.uid in resource.data.participants);
+      allow create: if active()
+        && request.resource.data.buyerId == request.auth.uid
+        && request.resource.data.participants.size() == 2
+        && request.auth.uid in request.resource.data.participants
+        && request.resource.data.sellerId in request.resource.data.participants
+        && chatId == request.resource.data.productId + '_' + request.auth.uid;
+      allow update: if active() && request.auth.uid in resource.data.participants && closeOk() && (
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['lastMessage', 'lastSenderId', 'lastAt', 'orderId', 'closed'])
+        // only the seller can commit to a price
+        || (resource.data.sellerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['lastMessage', 'lastSenderId', 'lastAt', 'agreedPrice'])));
+      allow delete: if isAdmin();
+
+      match /messages/{mid} {
+        function chat() { return get(/databases/$(database)/documents/chats/$(chatId)).data; }
+        allow read: if isAdmin() || (signedIn() && request.auth.uid in chat().participants);
+        allow create: if active() && request.auth.uid in chat().participants
+          && request.resource.data.senderId == request.auth.uid
+          && chat().get('closed', false) == false
+          && request.resource.data.type in ['text', 'offer', 'location', 'system'];
+        // the other person accepts / declines an offer
+        allow update: if active() && request.auth.uid in chat().participants
+          && resource.data.type == 'offer' && resource.data.senderId != request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['offerStatus'])
+          && request.resource.data.offerStatus in ['accepted', 'declined'];
+        allow delete: if isAdmin();
+      }
+    }
+
+    match /reports/{id} {
+      allow create: if active() && request.resource.data.reporterId == request.auth.uid
+                       && request.resource.data.status == 'open';
+      allow read: if signedIn() && (resource.data.reporterId == request.auth.uid || isAdmin());
+      allow update, delete: if isAdmin();
+    }
+  }
+}
